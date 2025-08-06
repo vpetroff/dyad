@@ -96,15 +96,89 @@ interface DeleteCustomModelParams {
   modelApiName: string;
 }
 
+// Environment detection
+function isElectronEnvironment(): boolean {
+  return typeof window !== "undefined" && 
+         typeof (window as any).electron !== "undefined" &&
+         typeof (window as any).electron.ipcRenderer !== "undefined";
+}
+
 export class IpcClient {
   private static instance: IpcClient;
-  private ipcRenderer: IpcRenderer;
+  private webClient: any; // Will be imported dynamically to avoid circular deps
+  private ipcRenderer: IpcRenderer | null;
   private chatStreams: Map<number, ChatStreamCallbacks>;
   private appStreams: Map<number, AppStreamCallbacks>;
+  private isElectron: boolean;
+  
   private constructor() {
-    this.ipcRenderer = (window as any).electron.ipcRenderer as IpcRenderer;
+    this.isElectron = isElectronEnvironment();
     this.chatStreams = new Map();
     this.appStreams = new Map();
+    
+    if (this.isElectron) {
+      this.ipcRenderer = (window as any).electron.ipcRenderer as IpcRenderer;
+      this.setupElectronListeners();
+    } else {
+      this.ipcRenderer = null;
+      this.setupWebClient();
+    }
+  }
+  
+  private async setupWebClient() {
+    // Dynamically import web client to avoid circular dependency
+    try {
+      const { webApiClient } = await import("../api/web_client");
+      this.webClient = webApiClient;
+      
+      // Create a mock ipcRenderer for web environment that delegates to webClient
+      this.ipcRenderer = {
+        invoke: async (channel: string, ...args: unknown[]) => {
+          // Map IPC channels to web client methods
+          switch (channel) {
+            case "get-user-settings":
+              return this.webClient.getUserSettings();
+            case "set-user-settings":
+              return this.webClient.setUserSettings(args[0] as any);
+            case "get-env-vars":
+              return this.webClient.getEnvVars();
+            case "create-app":
+              return this.webClient.createApp(args[0] as any);
+            case "get-app":
+              return this.webClient.getApp(args[0] as number);
+            case "get-app-env-vars":
+              return this.webClient.getAppEnvVars(args[0] as any);
+            case "set-app-env-vars":
+              return this.webClient.setAppEnvVars(args[0] as any);
+            case "list-apps":
+              return this.webClient.listApps();
+            case "get-chats":
+              return this.webClient.getChats(args[0] as number);
+            case "get-chat":
+              return this.webClient.getChat(args[0] as number);
+            case "create-chat":
+              return this.webClient.createChat(args[0] as number);
+            default:
+              console.warn(`[Web IPC] Unimplemented channel: ${channel}`);
+              throw new Error(`Channel ${channel} not implemented in web environment`);
+          }
+        },
+        on: (channel: string, listener: (...args: any[]) => void) => {
+          console.warn(`[Web IPC] Event listeners not implemented for channel: ${channel}`);
+          return () => {}; // Return empty unsubscribe function
+        },
+        removeAllListeners: (channel: string) => {
+          console.warn(`[Web IPC] removeAllListeners not implemented for channel: ${channel}`);
+        }
+      } as any;
+    } catch (error) {
+      console.error("Failed to load web client:", error);
+    }
+  }
+  
+  private setupElectronListeners() {
+    if (!this.ipcRenderer) return;
+    
     // Set up listeners for stream events
     this.ipcRenderer.on("chat:response:chunk", (data) => {
       if (
@@ -128,7 +202,9 @@ export class IpcClient {
           );
         }
       } else {
-        showError(new Error(`[IPC] Invalid chunk data received: ${data}`));
+        if (typeof showError === 'function') {
+          showError(new Error(`[IPC] Invalid chunk data received: ${data}`));
+        }
       }
     });
 
@@ -146,7 +222,9 @@ export class IpcClient {
           callbacks.onOutput({ type, message, appId, timestamp: Date.now() });
         }
       } else {
-        showError(new Error(`[IPC] Invalid app output data received: ${data}`));
+        if (typeof showError === 'function') {
+          showError(new Error(`[IPC] Invalid app output data received: ${data}`));
+        }
       }
     });
 
@@ -187,36 +265,65 @@ export class IpcClient {
   }
 
   public async restartDyad(): Promise<void> {
-    await this.ipcRenderer.invoke("restart-dyad");
+    if (this.isElectron && this.ipcRenderer) {
+      await this.ipcRenderer.invoke("restart-dyad");
+    } else if (this.webClient) {
+      await this.webClient.restartDyad();
+    }
   }
 
   public async reloadEnvPath(): Promise<void> {
-    await this.ipcRenderer.invoke("reload-env-path");
+    if (this.isElectron && this.ipcRenderer) {
+      await this.ipcRenderer.invoke("reload-env-path");
+    } else if (this.webClient) {
+      await this.webClient.reloadEnvPath();
+    }
   }
 
   // Create a new app with an initial chat
   public async createApp(params: CreateAppParams): Promise<CreateAppResult> {
-    return this.ipcRenderer.invoke("create-app", params);
+    if (this.isElectron && this.ipcRenderer) {
+      return this.ipcRenderer.invoke("create-app", params);
+    } else if (this.webClient) {
+      return this.webClient.createApp(params);
+    }
+    throw new Error("No client available");
   }
 
-  public async getApp(appId: number): Promise<App> {
-    return this.ipcRenderer.invoke("get-app", appId);
+  public async getApp(appId: string): Promise<App> {
+    if (this.isElectron && this.ipcRenderer) {
+      return this.ipcRenderer.invoke("get-app", appId);
+    } else if (this.webClient) {
+      return this.webClient.getApp(appId);
+    }
+    throw new Error("No client available");
   }
 
-  public async getAppEnvVars(
-    params: GetAppEnvVarsParams,
-  ): Promise<{ key: string; value: string }[]> {
-    return this.ipcRenderer.invoke("get-app-env-vars", params);
+  public async getAppEnvVars(params: GetAppEnvVarsParams): Promise<Record<string, string>> {
+    if (this.isElectron && this.ipcRenderer) {
+      return this.ipcRenderer.invoke("get-app-env-vars", params);
+    } else if (this.webClient) {
+      return this.webClient.getAppEnvVars(params);
+    }
+    throw new Error("No client available");
   }
 
   public async setAppEnvVars(params: SetAppEnvVarsParams): Promise<void> {
-    return this.ipcRenderer.invoke("set-app-env-vars", params);
+    if (this.isElectron && this.ipcRenderer) {
+      return this.ipcRenderer.invoke("set-app-env-vars", params);
+    } else if (this.webClient) {
+      return this.webClient.setAppEnvVars(params);
+    }
+    throw new Error("No client available");
   }
 
   public async getChat(chatId: number): Promise<Chat> {
     try {
+      if (!this.ipcRenderer) {
+        throw new Error("IPC not available");
+      }
       const data = await this.ipcRenderer.invoke("get-chat", chatId);
-      return data;
+      return data as Chat;
     } catch (error) {
       showError(error);
       throw error;
@@ -226,6 +333,9 @@ export class IpcClient {
   // Get all chats
   public async getChats(appId?: number): Promise<ChatSummary[]> {
     try {
+      if (!this.ipcRenderer) {
+        throw new Error("IPC not available");
+      }
       const data = await this.ipcRenderer.invoke("get-chats", appId);
       return ChatSummariesSchema.parse(data);
     } catch (error) {
@@ -236,14 +346,20 @@ export class IpcClient {
 
   // Get all apps
   public async listApps(): Promise<ListAppsResponse> {
-    return this.ipcRenderer.invoke("list-apps");
+    if (!this.ipcRenderer) {
+      throw new Error("IPC not available");
+    }
+    return this.ipcRenderer.invoke("list-apps") as Promise<ListAppsResponse>;
   }
 
   public async readAppFile(appId: number, filePath: string): Promise<string> {
+    if (!this.ipcRenderer) {
+      throw new Error("IPC not available");
+    }
     return this.ipcRenderer.invoke("read-app-file", {
       appId,
       filePath,
-    });
+    }) as Promise<string>;
   }
 
   // Edit a file in an app directory
@@ -252,11 +368,14 @@ export class IpcClient {
     filePath: string,
     content: string,
   ): Promise<EditAppFileReturnType> {
+    if (!this.ipcRenderer) {
+      throw new Error("IPC not available");
+    }
     return this.ipcRenderer.invoke("edit-app-file", {
       appId,
       filePath,
       content,
-    });
+    }) as Promise<EditAppFileReturnType>;
   }
 
   // New method for streaming responses
@@ -433,10 +552,17 @@ export class IpcClient {
   // Get allow-listed environment variables
   public async getEnvVars(): Promise<Record<string, string | undefined>> {
     try {
-      const envVars = await this.ipcRenderer.invoke("get-env-vars");
-      return envVars as Record<string, string | undefined>;
+      if (this.isElectron && this.ipcRenderer) {
+        const envVars = await this.ipcRenderer.invoke("get-env-vars");
+        return envVars as Record<string, string | undefined>;
+      } else if (this.webClient) {
+        return this.webClient.getEnvVars();
+      }
+      throw new Error("No client available");
     } catch (error) {
-      showError(error);
+      if (typeof showError === 'function') {
+        showError(error);
+      }
       throw error;
     }
   }
@@ -485,10 +611,17 @@ export class IpcClient {
   // Get user settings
   public async getUserSettings(): Promise<UserSettings> {
     try {
-      const settings = await this.ipcRenderer.invoke("get-user-settings");
-      return settings;
+      if (this.isElectron && this.ipcRenderer) {
+        const settings = await this.ipcRenderer.invoke("get-user-settings");
+        return settings;
+      } else if (this.webClient) {
+        return this.webClient.getUserSettings();
+      }
+      throw new Error("No client available");
     } catch (error) {
-      showError(error);
+      if (typeof showError === 'function') {
+        showError(error);
+      }
       throw error;
     }
   }
@@ -498,13 +631,20 @@ export class IpcClient {
     settings: Partial<UserSettings>,
   ): Promise<UserSettings> {
     try {
-      const updatedSettings = await this.ipcRenderer.invoke(
-        "set-user-settings",
-        settings,
-      );
-      return updatedSettings;
+      if (this.isElectron && this.ipcRenderer) {
+        const updatedSettings = await this.ipcRenderer.invoke(
+          "set-user-settings",
+          settings,
+        );
+        return updatedSettings;
+      } else if (this.webClient) {
+        return this.webClient.setUserSettings(settings);
+      }
+      throw new Error("No client available");
     } catch (error) {
-      showError(error);
+      if (typeof showError === 'function') {
+        showError(error);
+      }
       throw error;
     }
   }
@@ -566,6 +706,12 @@ export class IpcClient {
   public onGithubDeviceFlowUpdate(
     callback: (data: GitHubDeviceFlowUpdateData) => void,
   ): () => void {
+    if (!this.isElectron || !this.ipcRenderer) {
+      // In web environment, return a no-op function
+      console.warn("GitHub device flow not available in web environment");
+      return () => {};
+    }
+    
     const listener = (data: any) => {
       console.log("github:flow-update", data);
       callback(data as GitHubDeviceFlowUpdateData);
@@ -573,33 +719,45 @@ export class IpcClient {
     this.ipcRenderer.on("github:flow-update", listener);
     // Return a function to remove the listener
     return () => {
-      this.ipcRenderer.removeListener("github:flow-update", listener);
+      this.ipcRenderer?.removeListener("github:flow-update", listener);
     };
   }
 
   public onGithubDeviceFlowSuccess(
     callback: (data: GitHubDeviceFlowSuccessData) => void,
   ): () => void {
+    if (!this.isElectron || !this.ipcRenderer) {
+      // In web environment, return a no-op function
+      console.warn("GitHub device flow not available in web environment");
+      return () => {};
+    }
+    
     const listener = (data: any) => {
       console.log("github:flow-success", data);
       callback(data as GitHubDeviceFlowSuccessData);
     };
     this.ipcRenderer.on("github:flow-success", listener);
     return () => {
-      this.ipcRenderer.removeListener("github:flow-success", listener);
+      this.ipcRenderer?.removeListener("github:flow-success", listener);
     };
   }
 
   public onGithubDeviceFlowError(
     callback: (data: GitHubDeviceFlowErrorData) => void,
   ): () => void {
+    if (!this.isElectron || !this.ipcRenderer) {
+      // In web environment, return a no-op function
+      console.warn("GitHub device flow not available in web environment");
+      return () => {};
+    }
+    
     const listener = (data: any) => {
       console.log("github:flow-error", data);
       callback(data as GitHubDeviceFlowErrorData);
     };
     this.ipcRenderer.on("github:flow-error", listener);
     return () => {
-      this.ipcRenderer.removeListener("github:flow-error", listener);
+      this.ipcRenderer?.removeListener("github:flow-error", listener);
     };
   }
   // --- End GitHub Device Flow ---
@@ -869,12 +1027,18 @@ export class IpcClient {
   public onDeepLinkReceived(
     callback: (data: DeepLinkData) => void,
   ): () => void {
+    if (!this.isElectron || !this.ipcRenderer) {
+      // In web environment, return a no-op function
+      console.warn("Deep link events not available in web environment");
+      return () => { /* no-op */ };
+    }
+    
     const listener = (data: any) => {
       callback(data as DeepLinkData);
     };
     this.ipcRenderer.on("deep-link-received", listener);
     return () => {
-      this.ipcRenderer.removeListener("deep-link-received", listener);
+      this.ipcRenderer?.removeListener("deep-link-received", listener);
     };
   }
 
